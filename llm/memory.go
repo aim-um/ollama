@@ -141,6 +141,17 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 	}
 	slog.Debug("evaluating", "library", gpus[0].Library, "gpu_count", len(gpus), "available", availableList)
 
+	// Track remaining GPU memory for each GPU
+	remainingGPUMemory := make([]uint64, len(gpus))
+	for i, gpu := range gpus {
+		if useAimdMemory && availableGPUMemGiB > 0 {
+			// Convert GiB to bytes for aimd memory
+			remainingGPUMemory[i] = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
+		} else {
+			remainingGPUMemory[i] = gpu.FreeMemory
+		}
+	}
+
 	for _, projector := range projectors {
 		llamaEngineProjectorWeights += projectorMemoryRequirements(projector)
 
@@ -227,14 +238,8 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 			gzo = gpuZeroOverhead
 		}
 
-		// Use aimd memory if available, otherwise use system-detected memory
-		var availableMemory uint64
-		if useAimdMemory && availableGPUMemGiB > 0 {
-			// Convert GiB to bytes
-			availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
-		} else {
-			availableMemory = gpus[i].FreeMemory
-		}
+		// Use remaining GPU memory for this GPU
+		availableMemory := remainingGPUMemory[i]
 
 		// Only include GPUs that can fit the graph, gpu minimum, the layer buffer and at least more layer
 		if availableMemory < overhead+gzo+max(graphPartialOffload, graphFullOffload)+gpus[i].MinimumMemory+2*layerSize {
@@ -287,14 +292,8 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 			g := gpusWithSpace[i%j]
 			used := gpuAllocations[g.i] + max(graphPartialOffload, graphFullOffload)
 
-			// Use aimd memory if available, otherwise use system-detected memory
-			var availableMemory uint64
-			if useAimdMemory && availableGPUMemGiB > 0 {
-				// Convert GiB to bytes
-				availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
-			} else {
-				availableMemory = g.g.FreeMemory
-			}
+			// Use remaining GPU memory for this GPU
+			availableMemory := remainingGPUMemory[g.i]
 
 			if availableMemory > overhead+used+layerSize {
 				gpuAllocations[g.i] += layerSize
@@ -322,14 +321,8 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 				g := gpusWithSpace[layerCount%j]
 				used := gpuAllocations[g.i] + max(graphPartialOffload, graphFullOffload)
 
-				// Use aimd memory if available, otherwise use system-detected memory
-				var availableMemory uint64
-				if useAimdMemory && availableGPUMemGiB > 0 {
-					// Convert GiB to bytes
-					availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
-				} else {
-					availableMemory = g.g.FreeMemory
-				}
+				// Use remaining GPU memory for this GPU
+				availableMemory := remainingGPUMemory[g.i]
 
 				if availableMemory > overhead+used+memoryLastLayer {
 					gpuAllocations[g.i] += memoryLastLayer
