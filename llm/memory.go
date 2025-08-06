@@ -1,11 +1,14 @@
 package llm
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"strings"
+
+	"ai-manager/aimdgoclient"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
@@ -20,7 +23,7 @@ func PredictServerFit(allGpus discover.GpuInfoList, f *ggml.GGML, adapters, proj
 	var estimatedVRAM uint64
 	for _, gpus := range allGpus.ByLibrary() {
 		var layerCount int
-		estimate := EstimateGPULayers(gpus, f, projectors, opts, numParallel)
+		estimate := EstimateGPULayers(gpus, f, projectors, opts, numParallel, nil)
 		layerCount, estimatedVRAM = estimate.Layers, estimate.VRAMSize
 		if opts.NumGPU < 0 {
 			if layerCount > 0 && layerCount >= int(f.KV().BlockCount()+1) {
@@ -71,7 +74,7 @@ type MemoryEstimate struct {
 
 // Given a model and one or more GPU targets, predict how many layers and bytes we can load, and the total size
 // The GPUs provided must all be the same Library
-func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []string, opts api.Options, numParallel int) MemoryEstimate {
+func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []string, opts api.Options, numParallel int, aimdClient *aimdgoclient.Client) MemoryEstimate {
 	// Graph size for a partial offload, applies to all GPUs
 	var graphPartialOffload uint64
 
@@ -102,11 +105,39 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 
 	// Overflow that didn't fit into the GPU
 	var overflow uint64
+	// Calculate the total size of the model in GB, accounting for the actual element size of each tensor
+	var totalModelSizeBytes uint64
+	layers := f.Tensors().GroupLayers()
+	for i := int(f.KV().BlockCount()) - 1; i >= 0; i-- {
+		// Some models have inconsistent layer sizes
+		if blk, ok := layers[fmt.Sprintf("blk.%d", i)]; ok {
+			totalModelSizeBytes += blk.Size()
+		}
+	}
+	totalModelSizeGB := float64(totalModelSizeBytes) / (1024 * 1024 * 1024)
+	slog.Debug("total model size", "bytes", totalModelSizeBytes, "gb", totalModelSizeGB)
+
+	var availableGPUMemGiB int64
+	var useAimdMemory bool
+	if aimdClient != nil {
+		gpuResource, err := aimdClient.LoadModel(context.Background(), int64(totalModelSizeGB), 0)
+		if err != nil {
+			slog.Warn("failed to get GPU memory from aimd, using fallback estimation", "error", err)
+		} else {
+			availableGPUMemGiB = gpuResource.GetGpuMem()
+			useAimdMemory = true
+			slog.Debug("aimd GPU memory available", "gib", availableGPUMemGiB)
+		}
+	}
 
 	overhead := envconfig.GpuOverhead()
 	availableList := make([]string, len(gpus))
 	for i, gpu := range gpus {
 		availableList[i] = format.HumanBytes2(gpu.FreeMemory)
+	}
+	if useAimdMemory && availableGPUMemGiB > 0 {
+		// Use aimd result instead of GPU free memory
+		availableList = []string{fmt.Sprintf("%d GiB", availableGPUMemGiB)}
 	}
 	slog.Debug("evaluating", "library", gpus[0].Library, "gpu_count", len(gpus), "available", availableList)
 
@@ -121,7 +152,6 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 		opts.NumCtx = max(opts.NumCtx, 2048)
 	}
 
-	layers := f.Tensors().GroupLayers()
 	// add one layer worth of memory as a buffer
 	if blk0, ok := layers["blk.0"]; ok {
 		layerSize = blk0.Size()
@@ -196,8 +226,18 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 		if len(gpusWithSpace) == 0 {
 			gzo = gpuZeroOverhead
 		}
+
+		// Use aimd memory if available, otherwise use system-detected memory
+		var availableMemory uint64
+		if useAimdMemory && availableGPUMemGiB > 0 {
+			// Convert GiB to bytes
+			availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
+		} else {
+			availableMemory = gpus[i].FreeMemory
+		}
+
 		// Only include GPUs that can fit the graph, gpu minimum, the layer buffer and at least more layer
-		if gpus[i].FreeMemory < overhead+gzo+max(graphPartialOffload, graphFullOffload)+gpus[i].MinimumMemory+2*layerSize {
+		if availableMemory < overhead+gzo+max(graphPartialOffload, graphFullOffload)+gpus[i].MinimumMemory+2*layerSize {
 			slog.Debug("gpu has too little memory to allocate any layers",
 				"id", gpus[i].ID,
 				"library", gpus[i].Library,
@@ -206,7 +246,7 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 				"driver", fmt.Sprintf("%d.%d", gpus[i].DriverMajor, gpus[i].DriverMinor),
 				"name", gpus[i].Name,
 				"total", format.HumanBytes2(gpus[i].TotalMemory),
-				"available", format.HumanBytes2(gpus[i].FreeMemory),
+				"available", format.HumanBytes2(availableMemory),
 				"minimum_memory", gpus[i].MinimumMemory,
 				"layer_size", format.HumanBytes2(layerSize),
 				"gpu_zer_overhead", format.HumanBytes2(gzo),
@@ -246,7 +286,17 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 		for j := len(gpusWithSpace); j > 0; j-- {
 			g := gpusWithSpace[i%j]
 			used := gpuAllocations[g.i] + max(graphPartialOffload, graphFullOffload)
-			if g.g.FreeMemory > overhead+used+layerSize {
+
+			// Use aimd memory if available, otherwise use system-detected memory
+			var availableMemory uint64
+			if useAimdMemory && availableGPUMemGiB > 0 {
+				// Convert GiB to bytes
+				availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
+			} else {
+				availableMemory = g.g.FreeMemory
+			}
+
+			if availableMemory > overhead+used+layerSize {
 				gpuAllocations[g.i] += layerSize
 				layerCounts[g.i]++
 				layerCount++
@@ -271,7 +321,17 @@ func EstimateGPULayers(gpus []discover.GpuInfo, f *ggml.GGML, projectors []strin
 			for j := len(gpusWithSpace); j > 0; j-- {
 				g := gpusWithSpace[layerCount%j]
 				used := gpuAllocations[g.i] + max(graphPartialOffload, graphFullOffload)
-				if g.g.FreeMemory > overhead+used+memoryLastLayer {
+
+				// Use aimd memory if available, otherwise use system-detected memory
+				var availableMemory uint64
+				if useAimdMemory && availableGPUMemGiB > 0 {
+					// Convert GiB to bytes
+					availableMemory = uint64(availableGPUMemGiB) * 1024 * 1024 * 1024
+				} else {
+					availableMemory = g.g.FreeMemory
+				}
+
+				if availableMemory > overhead+used+memoryLastLayer {
 					gpuAllocations[g.i] += memoryLastLayer
 					layerCounts[g.i]++
 					layerCount++

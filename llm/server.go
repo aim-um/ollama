@@ -25,6 +25,8 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
+	"ai-manager/aimdgoclient"
+
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
@@ -103,6 +105,9 @@ type llmServer struct {
 	loadProgress float32
 
 	sem *semaphore.Weighted
+
+	// aimdClient for GPU memory management
+	aimdClient *aimdgoclient.Client
 }
 
 // LoadModel will load a model from disk. The model must be in the GGML format.
@@ -146,7 +151,20 @@ func NewLlamaServer(gpus discover.GpuInfoList, modelPath string, f *ggml.GGML, a
 		opts.NumCtx = int(trainCtx) * numParallel
 	}
 
-	estimate := EstimateGPULayers(gpus, f, projectors, opts, numParallel)
+	// Initialize aimdclient.Client
+	client, err := aimdgoclient.New("localhost:50051", "ollama_"+modelPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create aimdclient: %w", err)
+	}
+
+	// Register the app with aimd
+	if err := client.RegisterApp(context.Background()); err != nil {
+		return nil, fmt.Errorf("failed to register app with aimdclient: %w", err)
+	} else {
+		slog.Info("app registered with aimdclient: ollama")
+	}
+
+	estimate := EstimateGPULayers(gpus, f, projectors, opts, numParallel, client)
 	if len(gpus) > 1 || gpus[0].Library != "cpu" {
 		switch {
 		case gpus[0].Library == "metal" && estimate.VRAMSize > systemTotalMemory:
@@ -393,6 +411,7 @@ func NewLlamaServer(gpus discover.GpuInfoList, modelPath string, f *ggml.GGML, a
 			totalLayers:   f.KV().BlockCount() + 1,
 			gpus:          gpus,
 			done:          make(chan error, 1),
+			aimdClient:    client,
 		}
 
 		s.cmd.Env = os.Environ()
@@ -736,6 +755,16 @@ func (s *llmServer) Completion(ctx context.Context, req CompletionRequest, fn fu
 	slog.Debug("completion request", "images", len(req.Images), "prompt", len(req.Prompt), "format", string(req.Format))
 	slog.Log(ctx, logutil.LevelTrace, "completion request", "prompt", req.Prompt)
 
+	// Notify aimd that generation is starting
+	if s.aimdClient != nil {
+		gpuResource, err := s.aimdClient.StartGeneration(ctx)
+		if err != nil {
+			slog.Warn("failed to notify aimd of generation start", "error", err)
+		} else {
+			slog.Debug("aimd generation started", "gpu_mem", gpuResource.GetGpuMem())
+		}
+	}
+
 	if len(req.Format) > 0 {
 		switch string(req.Format) {
 		case `null`, `""`:
@@ -1026,6 +1055,13 @@ func (s *llmServer) Close() error {
 		s.llamaModel = nil
 	}
 	s.llamaModelLock.Unlock()
+
+	if s.aimdClient != nil {
+		slog.Debug("stopping aimd client")
+		s.aimdClient.TerminateApp(context.Background())
+		s.aimdClient.Close()
+		s.aimdClient = nil
+	}
 
 	if s.cmd != nil {
 		slog.Debug("stopping llama server", "pid", s.Pid())
